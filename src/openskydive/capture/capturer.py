@@ -41,6 +41,7 @@ class Capturer:
         self.gate = gate or ChangeGate()
         self.on_frame = on_frame
         self._stop = threading.Event()
+        self._lifecycle = threading.Lock()
         self._thread: threading.Thread | None = None
         self.stats = {"grabs": 0, "kept": 0, "errors": 0, "grab_ms": 0.0, "encode_ms": 0.0}
         self.last_error: str | None = None
@@ -91,13 +92,25 @@ class Capturer:
             self._stop.wait(max(0.0, period - elapsed))
 
     def start(self) -> "Capturer":
-        if self._thread is None:
+        with self._lifecycle:
+            if self._thread is not None and self._thread.is_alive():
+                if self._stop.is_set():
+                    raise RuntimeError("previous capture is still stopping")
+                return self
+            # Only clear the stop signal once the previous worker has exited.
+            # A slow backend can outlive stop()'s bounded join.
+            self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="openskydive-capture", daemon=True)
             self._thread.start()
         return self
 
     def stop(self) -> None:
-        self._stop.set()
-        if self._thread:
-            self._thread.join(timeout=2.0)
-            self._thread = None
+        with self._lifecycle:
+            self._stop.set()
+            thread = self._thread
+        # A callback runs on the capture thread and may request its own stop.
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+            with self._lifecycle:
+                if self._thread is thread and not thread.is_alive():
+                    self._thread = None
